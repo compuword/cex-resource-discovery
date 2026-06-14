@@ -49,12 +49,14 @@ log = logging.getLogger("find_resources")
 # Port definitions (mirrors network_config.yaml + ports_and_stack.md)
 # ---------------------------------------------------------------
 PORTS = {
-    "npu_rx":      7474,
-    "npu_health":  7476,
-    "npu_tx":      7475,   # watchdog API
-    "gpu_rx":      7478,
-    "gpu_health":  7479,
-    "discovery":   7480,   # this service's own HTTP API
+    "npu_rx":       7474,
+    "npu_health":   7476,
+    "npu_tx":       7475,   # watchdog API
+    "gpu_rx":       7478,
+    "gpu_health":   7479,
+    "discovery":    7480,   # this service's own HTTP API
+    "llama_rpc":    50052,  # llama.cpp RPC compute node
+    "llama_server": 8080,   # llama-server OpenAI-compatible API
 }
 
 RESOURCE_FILE = pathlib.Path(
@@ -146,8 +148,10 @@ class ResourceRegistry:
 
     def total_compute(self) -> dict:
         available = self.get_available()
-        npu_servers = [r for r in available if r.kind in ("npu", "local_npu")]
-        gpu_servers = [r for r in available if r.kind in ("gpu", "local_gpu")]
+        npu_servers   = [r for r in available if r.kind in ("npu", "local_npu")]
+        gpu_servers   = [r for r in available if r.kind in ("gpu", "local_gpu")]
+        llama_rpc     = [r for r in available if r.kind == "llama_rpc"]
+        llama_servers = [r for r in available if r.kind == "llama_server"]
 
         all_providers: List[str] = []
         for r in available:
@@ -156,16 +160,23 @@ class ResourceRegistry:
                 all_providers.extend(p)
             elif p:
                 all_providers.append(p)
+        if llama_rpc:
+            all_providers.append("llama.cpp RPC")
+        if llama_servers:
+            all_providers.append("llama-server")
 
         return {
-            "npu_count":        len(npu_servers),
-            "gpu_count":        len(gpu_servers),
-            "total_servers":    len(available),
-            "total_registered": len(self._resources),
-            "npu_hosts":        [r.host for r in npu_servers],
-            "gpu_hosts":        [r.host for r in gpu_servers],
-            "providers":        list(set(all_providers)),
-            "timestamp":        _now(),
+            "npu_count":          len(npu_servers),
+            "gpu_count":          len(gpu_servers),
+            "llama_rpc_count":    len(llama_rpc),
+            "llama_server_count": len(llama_servers),
+            "total_servers":      len(available),
+            "total_registered":   len(self._resources),
+            "npu_hosts":          [r.host for r in npu_servers],
+            "gpu_hosts":          [r.host for r in gpu_servers],
+            "llama_rpc_hosts":    [r.host for r in llama_rpc],
+            "providers":          list(set(all_providers)),
+            "timestamp":          _now(),
         }
 
     def snapshot(self) -> dict:
@@ -211,16 +222,21 @@ def scan_lan(subnet: str, registry: ResourceRegistry, timeout: float = SCAN_TIME
     def probe_host(ip: str):
         results: List[Tuple[str, int, int, str]] = []
         checks = [
-            (PORTS["npu_health"], PORTS["npu_rx"],  "npu"),
-            (PORTS["gpu_health"], PORTS["gpu_rx"],  "gpu"),
-            (PORTS["npu_tx"],     PORTS["npu_rx"],  "npu"),  # watchdog API port
+            (PORTS["npu_health"],   PORTS["npu_rx"],    "npu"),
+            (PORTS["gpu_health"],   PORTS["gpu_rx"],    "gpu"),
+            (PORTS["npu_tx"],       PORTS["npu_rx"],    "npu"),   # watchdog API
+            (PORTS["llama_rpc"],    PORTS["llama_rpc"], "llama_rpc"),
+            (PORTS["llama_server"], PORTS["llama_rpc"], "llama_server"),
         ]
+        seen_kinds: set = set()
         for hlt_port, rx_port, kind in checks:
+            if kind in seen_kinds:
+                continue
             try:
                 s = socket.create_connection((ip, hlt_port), timeout=timeout)
                 s.close()
                 results.append((ip, rx_port, hlt_port, kind))
-                break  # one port match per host is enough for initial registration
+                seen_kinds.add(kind)
             except OSError:
                 pass
         return results
